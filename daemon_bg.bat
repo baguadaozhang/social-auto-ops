@@ -16,8 +16,9 @@ echo.
 echo ==== LinkedIn daemon (supervised) ====
 echo Started: %DATE% %TIME%
 echo Close this window to stop it.
-"%PY%" main.py daemon
+"%PY%" main.py daemon >> "%~dp0data\logs\daemon_console.log" 2>&1
 echo.
+>> "%~dp0data\logs\daemon_console.log" echo [%DATE% %TIME%] daemon exited, restart in 30s
 echo Daemon exited at %DATE% %TIME%. Restarting in 30s, Ctrl+C to stop.
 timeout /t 30 /nobreak >nul
 goto start
