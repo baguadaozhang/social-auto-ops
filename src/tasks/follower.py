@@ -45,6 +45,45 @@ def industry_match(text: str) -> bool:
     return any(word in body for word in _INDUSTRY_HINTS)
 
 
+# 同行身份词：简介/卡片里出现这些，基本断定是工厂或出口商，不是买家。
+# 只收强信号。supplier / wholesaler / distributor 两边都会用，故意不收。
+_PEER_HINTS = (
+    "manufacturer", "factory", "oem", "odm", "export manager", "export sales",
+    "exporting", "exporter", "our factory", "our workshop", "production line",
+    "工厂", "生产厂家", "制造商", "出口商", "外贸经理", "外贸业务", "代加工",
+)
+
+# 中国及主要产业带地名：命中就当成「同行在同一片市场」，不算海外买家。
+# 2026-11-30 复盘：关注闸门只按行业词判断，28 个关注里 18 个是中国同行，
+# 因为它们的中文/英文简介里 sanitary ware、bathroom 出现得比真买家还密。
+_CN_REGION_HINTS = (
+    "中国", "china", "prc",
+    "广东省", "浙江省", "福建省", "江苏省", "山东省", "上海市",
+    "guangdong", "zhejiang", "fujian", "jiangsu", "shandong", "shanghai",
+    "ningbo", "foshan", "guangzhou", "shenzhen", "xiamen", "hangzhou",
+    "wenzhou", "chaozhou", "zhongshan", "dongguan", "jiangmen", "taizhou",
+    "佛山", "广州", "潮州", "宁波", "温州", "厦门", "杭州", "深圳", "东莞",
+    "江门", "中山", "台州",
+)
+
+
+def _hit(text: str, words: tuple[str, ...]) -> bool:
+    body = (text or "").lower()
+    return any(word in body for word in words)
+
+
+def _cjk_name(name: str) -> bool:
+    """名字里有 2 个以上汉字就当中国同行。
+
+    为什么只用名字判断：卡片正文里**每条都有中文界面文字**
+    （"信息流动态""已关注""个月"），拿整段正文数汉字会把所有人误杀。
+    名字是干净的。代价是海外华人用中文名会被误判，养成期这个代价可以接受。
+    """
+    return sum(1 for ch in (name or "") if "\u4e00" <= ch <= "\u9fff") >= 2
+
+
+
+
 class Follower:
     """关注任务处理器。第一版只支持领英。"""
 
@@ -105,6 +144,22 @@ class Follower:
         kind = str(info.get("kind") or "")
         if url and self.db.has_lead_url(url):
             return True, "commented_before"
+
+        # 同行 / 中国产业带过滤必须排在下面几条之前：
+        # 一个提到 sanitary ware 的中国工厂，会被 topic_match / industry_match
+        # 直接放行；而「二度人脉」也不代表是买家，同行之间二度太常见。
+        # 唯一豁免是上面那条 commented_before —— 已经建立过互动的人不因为身份被否。
+        card_text = str(info.get("card_text") or "")
+        if card_text:
+            if self.config.get("follow.exclude_peers", True) and _hit(card_text, _PEER_HINTS):
+                return False, "peer_identity"
+            if self.config.get("follow.exclude_cn", True):
+                if _hit(card_text, _CN_REGION_HINTS):
+                    return False, "cn_region"
+                # 卡片正文常常只有职位没有地区（搜索卡片就是如此），
+                # 这时用名字兜底：中文名基本等于国内同行。
+                if _cjk_name(str(info.get("target") or "")):
+                    return False, "cn_name"
         if kind == "company":
             if not self.config.get("follow.allow_company", True):
                 return False, "company_not_allowed"

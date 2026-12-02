@@ -972,6 +972,13 @@ class LinkedInPlatform(BasePlatform):
         kind = str(actor.get("kind") or "")
         raw_name = str(actor.get("name") or "").strip()
         name = raw_name.splitlines()[0].strip() if raw_name else ""
+        # 卡片正文（职位/地区/公司）——关注前的行业过滤要用。
+        # 2026-11-30 的教训：只按「简介里提到 sanitaryware」判对口，
+        # 命中的几乎全是中国同行工厂，所以必须连地区一起看。
+        try:
+            card_text = (card.inner_text() or "")[:500]
+        except Exception:
+            card_text = ""
         return {
             "ok": button is not None,
             "has_button": button is not None,
@@ -980,6 +987,7 @@ class LinkedInPlatform(BasePlatform):
             # 公司页没有「几度人脉」，取 0 是正常值而非异常
             "degree": degree if kind == "person" else 0,
             "kind": kind,
+            "card_text": card_text,
         }
 
     def _wait_followed(self, page, card, timeout_s: float = 6.0) -> bool:
