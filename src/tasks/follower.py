@@ -82,6 +82,15 @@ def _cjk_name(name: str) -> bool:
     return sum(1 for ch in (name or "") if "\u4e00" <= ch <= "\u9fff") >= 2
 
 
+def _country_hit(text: str, targets: tuple[str, ...]) -> bool:
+    """地区/国家是否命中目标市场清单（英文名或中文名都行）。"""
+    if not targets:
+        return True
+    body = (text or "").lower()
+    return any(t.lower() in body for t in targets)
+
+
+
 
 
 class Follower:
@@ -125,8 +134,12 @@ class Follower:
         return self.config.get(f"platforms.{platform}.feed_url", "")
 
     def _pick_keyword(self) -> str | None:
-        keywords = list(self.config.get("schedule.comment_keywords", []) or [])
-        return random.choice(keywords) if keywords else None
+        # 关注用的搜索词和评论用的分开：评论要行业词（找可讨论的帖子），
+        # 关注要买家词（找到买家的帖子，才有真买家可关注）。
+        pool = list(self.config.get("follow.content_queries", []) or [])
+        if not pool:
+            pool = list(self.config.get("schedule.comment_keywords", []) or [])
+        return random.choice(pool) if pool else None
 
     def _quality_pass(self, info: dict, post_text: str) -> tuple[bool, str]:
         """三类只加其一：评论过的帖主 > 二度人脉 > 帖子命中行业话题。
@@ -178,18 +191,20 @@ class Follower:
         return False, "quality_gate"
 
     # ---------- 执行 ----------
-    def _profile_precheck(self, impl, page, info: dict):
+    def _profile_precheck(self, impl, page, info: dict, snap: dict | None = None):
         """关注前打开主页确认身份，返回 (是否通过, 原因, 快照)。
 
         卡片上常常只有名字和职位、没有地区（搜索结果卡片就是这样），
         「是不是中国同行」只能靠中文名猜。主页上写着「中国 浙江省 宁波市」，
         判得准得多——这也正是真人点进去看一眼的动作。
         代价：每个候选人多一次页面加载（8-12 秒）。
+        snap 传入时表示页面已经在主页上，直接用它，不再导航。
         """
         url = str(info.get("url") or "").strip()
-        if not url:
+        if not url and snap is None:
             return True, "no_url", None
-        snap = impl.profile_snapshot(page, url)
+        if snap is None:
+            snap = impl.profile_snapshot(page, url)
         if not snap.get("ok"):
             return False, "profile_unreadable", snap
         lines = [ln.strip() for ln in str(snap.get("text") or "").splitlines() if ln.strip()]
@@ -202,6 +217,12 @@ class Follower:
                 return False, "cn_region_profile", snap
             if _cjk_name(str(snap.get("name") or "")):
                 return False, "cn_name_profile", snap
+        # 目标市场：只在人脉搜索模式（follow.source=people）下生效。
+        # 关键词搜索模式的帖子作者分布太杂，加这层会把人都挡光。
+        if str(self.config.get("follow.source", "content")).lower() == "people":
+            targets = tuple(self.config.get("follow.target_countries", []) or ())
+            if targets and not _country_hit(str(snap.get("text") or "")[:600], targets):
+                return False, "country_not_target", snap
         return True, "profile_ok", snap
 
     def run(
@@ -256,7 +277,23 @@ class Follower:
             return result
         count = min(count, cap_left)
 
-        target = self._target_url(platform, keyword or self._pick_keyword(), url)
+        source = str(self.config.get("follow.source", "content")).lower()
+        base_url = self.config.get(f"platforms.{platform}.base_url", "https://www.linkedin.com")
+        if source == "people":
+            # 人脉搜索：直接按「职位 + 产品」找人，地区交给主页预检判。
+            # 关键词搜索是"搜帖子再看作者是谁"，命中率低得多——
+            # 2026-12-03 那天三个时段搜 Canton Fair，作者全是国内参展商。
+            queries = list(self.config.get("follow.people_queries", []) or [])
+            if not queries:
+                queries = ["sanitary ware"]
+            query = random.choice(queries)
+            target = (
+                f"{base_url}/search/results/people/?keywords={quote(query)}"
+                "&origin=GLOBAL_SEARCH_HEADER"
+            )
+            result["query"] = query
+        else:
+            target = self._target_url(platform, keyword or self._pick_keyword(), url)
         try:
             page = self.browser.page(platform, target)
             self.risk.check_page(page, platform)
@@ -280,26 +317,95 @@ class Follower:
         result["cards_found"] = impl.wait_cards(page)
 
         done = 0
+        if source == "people":
+            # 人脉搜索：卡片上没有任何 /in/ 地址（href 统一是 linkedin.com 根域），
+            # 只能点进去再读 URL —— 真人也是这么做的。读完判身份/地区，
+            # 过了就在主页点关注，然后返回搜索结果继续下一个。
+            total = impl.count_cards(page)
+            result["candidates"] = total
+            for i in range(total):
+                if done >= count:
+                    break
+                opened = impl.open_person(page, i)
+                if not opened.get("ok"):
+                    result["details"].append(
+                        {"index": i, "status": "skipped",
+                         "reason": f"open_failed:{opened.get('error')}"}
+                    )
+                    continue
+                snap = impl.read_profile(page)
+                name = str(snap.get("name") or "")
+                poke, pwhy, snap2 = self._profile_precheck(
+                    impl, page, {"url": page.url, "target": name}, snap=snap
+                )
+                if not poke:
+                    result["skipped"] += 1
+                    result["details"].append(
+                        {"index": i, "status": "skipped", "reason": pwhy,
+                         "target": name,
+                         "profile_head": (snap2 or {}).get("head", "")[:120]}
+                    )
+                else:
+                    outcome = impl.follow_on_profile(page, name=name)
+                    if outcome.get("success"):
+                        result["success"] += 1
+                        done += 1
+                    result["details"].append(
+                        {"index": i, "gate": "people_query+profile", **outcome,
+                         "profile_head": (snap2 or {}).get("head", "")[:160]}
+                    )
+                    if done < count:
+                        self.humanizer.sleep_range(20, 90)
+                # 回到搜索结果（失败就整页重开，保证下一张卡片位置正确）
+                try:
+                    page.go_back(timeout=30000)
+                except Exception:
+                    try:
+                        page.goto(target, timeout=45000)
+                    except Exception:
+                        pass
+                impl.wait_cards(page, timeout_s=15)
+
+            if manual and result["success"] > 0:
+                self.db.set_meta(gate_key, "1")
+                self.db.log(
+                    platform, "follow", "first_confirm_done",
+                    {"success": result["success"]},
+                )
+            return result
+
         # 一次性把候选读出来（只读、不点），再逐个处理。
         # 原因：主页预检会把页面导航走，边读边点的 index 会失效；
         # 先读完再动作，就不依赖页面还停在列表页。
         total = impl.count_cards(page)
         candidates: list[dict] = []
         for i in range(total):
-            info = impl.follow_target(page, i)
+            if source == "people":
+                # 人脉搜索里多数人只给「加为好友」，不要求卡片上有按钮
+                info = impl.person_candidate(page, i)
+            else:
+                info = impl.follow_target(page, i)
             if not info.get("ok"):
                 continue
             info["index"] = i
-            info["post_text"] = impl.post_text(page, i)
+            info["post_text"] = (
+                info.get("card_text", "") if source == "people" else impl.post_text(page, i)
+            )
             candidates.append(info)
         result["candidates"] = len(candidates)
 
-        precheck = bool(self.config.get("follow.profile_precheck", True))
+        # 人脉搜索必须走主页预检：卡片上只有一行职位，判断不了身份和地区
+        precheck = bool(self.config.get("follow.profile_precheck", True)) or source == "people"
         for cand in candidates:
             if done >= count:
                 break
             index = cand["index"]
-            ok, why = self._quality_pass(cand, cand.get("post_text") or "")
+            if source == "people":
+                # 人脉搜索的筛选全交给主页预检（身份 + 国家），
+                # 不再用「帖子话题」这套判据——买家发的帖子大多跟产品无关
+                ok, why = True, "people_query"
+            else:
+                ok, why = self._quality_pass(cand, cand.get("post_text") or "")
             if not ok:
                 result["skipped"] += 1
                 result["details"].append(

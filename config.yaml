@@ -156,6 +156,44 @@ follow:
   # （已关注的 Rajeev → following=True；只有加好友的 Narsing → 命中关注按钮），
   # 端到端点击还没在真人身上跑过一次，09:20 这一跑就是第一次真实验证。
   profile_precheck: true
+  # 找人方式（2026-12-03 改）：content=搜帖子再看作者；people=按职位搜人。
+  # 为什么改：关键词搜索（Canton Fair 之类）命中的作者几乎全是中国参展商，
+  # 过滤后一个不剩——三个时段白跑。改成人脉搜索后，卡片上是职位与公司，
+  # 地区由主页预检判断，命中率完全不同。
+  source: content
+  # 人脉搜索关键词：职位 + 品类。轮着用，避免同一搜索词反复出现在后台日志里。
+  # 2026-12-03 20:45 实测：本账号的人脉搜索结果卡片里**没有任何 /in/ 链接**
+  # （href 统一是 linkedin.com 根域，滚到底也是 0 个），JS 点击/鼠标点击都不跳转，
+  # 拿不到主页地址就没法预检，也就没法关注。所以暂时退回 content 模式。
+  people_queries:
+    - "Purchasing Manager sanitary"
+    - "Import Manager bathroom"
+    - "Category Buyer sanitary ware"
+    - "Procurement Manager bathroom fittings"
+    - "Buyer plumbing supplies"
+  # content 模式用这些词找「买家的帖子」，而不是同行工厂的帖子。
+  # 原来用的是 schedule.comment_keywords（行业词），搜出来全是国内出口商。
+  content_queries:
+    - "purchasing sanitary ware"
+    - "importing bathroom fittings"
+    - "sanitary ware distributor"
+    - "bathroom showroom supplier"
+    - "sanitary ware procurement"
+    - "bathroom fittings importer"
+  # 目标市场白名单（地区行包含其中之一才算对口）。留空 = 不限制国家。
+  target_countries:
+    - "United Arab Emirates"
+    - "Saudi Arabia"
+    - "Germany"
+    - "Netherlands"
+    - "Poland"
+    - "United Kingdom"
+    - "Australia"
+    - "South Africa"
+    - "Turkey"
+    - "Vietnam"
+    - "Brazil"
+    - "Mexico"
 
 # 评论量分阶段提升：测试期低量（先发现脚本问题、别封号），凭证据一档一档放。
 # 每档除了时间门槛 min_day，还必须过健康门槛 gate：不达标就停在上一档。

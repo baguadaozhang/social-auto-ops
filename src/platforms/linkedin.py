@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 from .base import BasePlatform
 from ..humanize import page_wait
@@ -779,6 +780,47 @@ class LinkedInPlatform(BasePlatform):
     }
     """
 
+    def person_candidate(self, page, index: int) -> dict:
+        """人群搜索（/search/results/people/）里的候选人。
+
+        与 follow_target 的区别：那里要求卡片上就有「关注」按钮，
+        而人脉搜索结果里多数人只给「加为好友」，关注按钮在主页上的「更多」里。
+        所以这里只要能拿到主页链接就算候选，真正能不能关注交给主页预检。
+        """
+        try:
+            card = self._card_locator(page, index)
+        except Exception:
+            return {"ok": False, "reason": "card_error"}
+        actor: dict = {}
+        try:
+            actor = card.evaluate(self._ACTOR_JS) or {}
+        except Exception:
+            pass
+        raw_name = str(actor.get("name") or "").strip()
+        name = raw_name.splitlines()[0].strip() if raw_name else ""
+        url = str(actor.get("url") or "").strip()
+        try:
+            card_text = (card.inner_text() or "")[:500]
+        except Exception:
+            card_text = ""
+        return {
+            "ok": bool(url),
+            "has_button": True,          # 让 _quality_pass 的按钮检查放行
+            "target": name,
+            "url": url,
+            "kind": str(actor.get("kind") or "person"),
+            "degree": 0,
+            "card_text": card_text,
+            "source": "people_search",
+        }
+
+    def person_search_url(self, base_url: str, query: str) -> str:
+        """拼 LinkedIn 人脉搜索地址。origin 用全局搜索头，和真人从搜索框进来一致。"""
+        return (
+            f"{base_url}/search/results/people/?keywords={quote(query)}"
+            "&origin=GLOBAL_SEARCH_HEADER"
+        )
+
     def _record_lead(self, page, card, index: int, text: str) -> None:
         """评论成功后记一条线索：评论了谁、在哪条帖子下、说了什么。
 
@@ -1100,6 +1142,65 @@ class LinkedInPlatform(BasePlatform):
         "button[aria-label^='Unfollow']",
     ]
 
+    def read_profile(self, page) -> dict:
+        """读当前已打开页面的主页文本（不导航）。
+
+        人脉搜索是"点进去再读"，此时已经在主页上，再 goto 一次等于白白刷新。
+        """
+        blocker = self.detect_blocker(page)
+        if blocker:
+            return {"ok": False, "error": blocker, "url": page.url}
+        text = ""
+        try:
+            text = page.evaluate(
+                "() => { const m = document.querySelector('main'); "
+                "return m ? m.innerText : document.body.innerText; }"
+            ) or ""
+        except Exception:
+            text = ""
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        return {
+            "ok": bool(lines),
+            "url": page.url,
+            "name": lines[0] if lines else "",
+            "text": text[:1200],
+        }
+
+    def open_person(self, page, index: int, timeout_s: float = 12.0) -> dict:
+        """在人脉搜索结果里点开第 index 个人，返回 {ok, url}。
+
+        为什么必须点而不是读 href：人脉搜索卡片里**没有任何 /in/ 链接**
+        （2026-12-03 实测：整个卡片只有一个 <a href="https://www.linkedin.com/">），
+        真实地址由 JS 跳转。真人也是点进去看，那就点。
+        """
+        try:
+            card = self._card_locator(page, index)
+        except Exception:
+            return {"ok": False, "error": "card_error"}
+        try:
+            card.scroll_into_view_if_needed(timeout=5000)
+            page_wait(page, 700, jitter=0.3)
+        except Exception:
+            pass
+        link = None
+        try:
+            loc = card.locator("a").first
+            if loc.count():
+                link = loc
+        except Exception:
+            link = None
+        if link is None:
+            return {"ok": False, "error": "no_link_in_card"}
+        prev = page.url
+        self.humanizer.human_click(link)
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            page_wait(page, 700, jitter=0.2)
+            if "/in/" in page.url and page.url != prev:
+                page_wait(page, 900, jitter=0.3)
+                return {"ok": True, "url": page.url}
+        return {"ok": False, "error": "not_navigated", "url": page.url}
+
     def profile_snapshot(self, page, url: str, wait_ms: int = 2200) -> dict:
         """打开某人主页，读回文本（名字/职位/地区/公司都在前几行）。
 
@@ -1171,12 +1272,75 @@ class LinkedInPlatform(BasePlatform):
                     pass
         return state
 
+    def _open_more_menu_and_find_follow(self, page, name: str) -> dict:
+        """主页上的「关注」有时藏在「更多」下拉里，打开菜单再找一次。"""
+        state = {"follow": None, "following": False, "label": ""}
+        more = None
+        for sel in (
+            "button[aria-label*='更多操作']",
+            "button[aria-label*='More actions']",
+            "button[aria-label*='更多']",
+        ):
+            loc = page.locator(sel).first
+            try:
+                if loc.count() and loc.is_visible():
+                    more = loc
+                    break
+            except Exception:
+                continue
+        if more is None:
+            return state
+        try:
+            self.humanizer.human_click(more)
+        except Exception:
+            return state
+        page_wait(page, 1200, jitter=0.3)
+        # 已经关注的人，菜单里是「取消关注」
+        for sel in (
+            "div[role='menuitem']:has-text('取消关注')",
+            "div[role='menuitem']:has-text('Unfollow')",
+        ):
+            loc = page.locator(sel).first
+            try:
+                if loc.count() and loc.is_visible():
+                    state["following"] = True
+                    state["label"] = "取消关注(菜单)"
+                    return state
+            except Exception:
+                continue
+        for sel in (
+            "div[role='menuitem']:has-text('关注')",
+            "div[role='menuitem']:has-text('Follow')",
+            "[role='menu'] button:has-text('关注')",
+            "[role='menu'] button:has-text('Follow')",
+        ):
+            loc = page.locator(sel).first
+            try:
+                if loc.count() and loc.is_visible():
+                    state["follow"] = loc
+                    state["label"] = "关注(菜单)"
+                    return state
+            except Exception:
+                continue
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+        return state
+
     def follow_on_profile(self, page, name: str = "") -> dict:
         """在当前已打开的主页上点关注（不做 Connect / 不发邀请）。"""
         state = self._name_follow_state(page, name)
         if state["following"]:
             return {"success": False, "error": "already_following", "target": name}
         button = state["follow"]
+        if button is None:
+            # 人脉搜索结果进来的人，主页上往往只给「加为好友」，
+            # 「关注」藏在「更多」下拉里。打开菜单再找一次。
+            state = self._open_more_menu_and_find_follow(page, name)
+            if state["following"]:
+                return {"success": False, "error": "already_following", "target": name}
+            button = state["follow"]
         if button is None:
             return {"success": False, "error": "主页上没有这个人的关注按钮（可能只能加好友）", "target": name}
 
