@@ -79,9 +79,13 @@ _COMMENT_BTN_SELECTORS = [
     "button[aria-label*='Comment']",
 ]
 _COMMENT_EDITOR_SELECTORS = [
+    # 2026-12-03 实测：点击「评论」后建出来的编辑器 aria-label 是
+    # 「创建评论的文本编辑器」，class 是 tiptap ProseMirror，role=textbox。
+    "div[aria-label*='创建评论的文本编辑器'][contenteditable='true']",
     "div[aria-label*='评论的文本编辑器'][contenteditable='true']",
     "div[aria-label*='comment'][contenteditable='true']",
     "div.tiptap.ProseMirror[contenteditable='true']",
+    "div[role='textbox'][contenteditable='true']",
 ]
 # 动作栏的"评论"是纯图标按钮（无文字），提交按钮是蓝底带「评论」文字，用 text-is 区分
 _COMMENT_SUBMIT_SELECTORS = [
@@ -645,12 +649,18 @@ class LinkedInPlatform(BasePlatform):
         if btn is None:
             return None
         self.humanizer.human_click(btn)
-        page_wait(page, 2200)
-        editor = self._first_in(card, _COMMENT_EDITOR_SELECTORS)
-        if editor is None:
-            # 有些版式下评论框渲染在卡片容器之外，兜底时找"离当前卡片最近"的编辑器，
-            # 避免选到上一条帖子的残留评论框
-            editor = self._editor_near_card(page, card)
+        # 2026-12-03：等 2.2 秒不够。实测点了「评论」之后编辑器要 2-3.5 秒才建出来，
+        # 视频帖更慢，于是 09:20 那两次都被判成「未找到评论输入框」。
+        # 改成轮询最多 8 秒，出编辑器就走。
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            page_wait(page, 600, jitter=0.2)
+            editor = self._first_in(card, _COMMENT_EDITOR_SELECTORS)
+            if editor is not None:
+                return editor
+        # 有些版式下评论框渲染在卡片容器之外，兜底时找"离当前卡片最近"的编辑器，
+        # 避免选到上一条帖子的残留评论框
+        editor = self._editor_near_card(page, card)
         return editor
 
     def _click_comment_submit(self, page, card, editor) -> bool:
