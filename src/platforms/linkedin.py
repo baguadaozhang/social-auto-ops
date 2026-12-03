@@ -1084,6 +1084,127 @@ class LinkedInPlatform(BasePlatform):
         except Exception as exc:
             return {"success": False, "error": f"关注异常: {type(exc).__name__}: {exc}"}
 
+    # ---------- 主页预检（关注前先看一眼这个人是谁） ----------
+    _UNFOLLOW_BTN_SELECTORS = [
+        "button[aria-label^='取消关注']",
+        "button[aria-label^='Unfollow']",
+    ]
+
+    def profile_snapshot(self, page, url: str, wait_ms: int = 2200) -> dict:
+        """打开某人主页，读回文本（名字/职位/地区/公司都在前几行）。
+
+        为什么多走一步：搜索卡片上通常只有名字和职位，没有地区，
+        「是不是中国同行」只能靠中文名猜。主页上有地区，判得准得多，
+        这也正是真人点进去看一眼的动作。
+        """
+        try:
+            page.goto(url, timeout=45000, wait_until="domcontentloaded")
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"打开主页失败: {type(exc).__name__}: {exc}"}
+        page_wait(page, wait_ms, jitter=0.3)
+        blocker = self.detect_blocker(page)
+        if blocker:
+            return {"ok": False, "error": blocker, "url": page.url}
+        text = ""
+        try:
+            text = page.evaluate(
+                "() => { const m = document.querySelector('main'); "
+                "return m ? m.innerText : document.body.innerText; }"
+            ) or ""
+        except Exception:
+            text = ""
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        return {
+            "ok": bool(lines),
+            "url": page.url,
+            "name": lines[0] if lines else "",
+            # 只取前 1200 字：够覆盖名字/职位/地区/当前公司，又不会被动态正文干扰
+            "text": text[:1200],
+        }
+
+    def follow_on_profile(self, page, name: str = "") -> dict:
+        """在当前已打开的主页上点关注（不做 Connect / 不发邀请）。"""
+        button = None
+        # 必须把查找范围限制在「主页顶部个人信息卡」里。
+        # 2026-12-03 踩到的坑：右栏广告和推荐位也有 aria-label 以「关注」开头的按钮，
+        # 用 page.locator(...).first 会点到广告（实测把一个广告主的公司页关注了）。
+        scope = None
+        try:
+            h1 = page.locator("main h1").first
+            if h1.count():
+                scope = h1.locator("xpath=ancestor::section[1]")
+        except Exception:
+            scope = None
+        for sel in self._FOLLOW_BTN_SELECTORS:
+            loc = (scope or page).locator(sel).first
+            try:
+                if loc.count() and loc.is_visible():
+                    button = loc
+                    break
+            except Exception:
+                continue
+        if button is None:
+            blob = ""
+            try:
+                blob = page.evaluate(
+                    "() => [...document.querySelectorAll('button')].slice(0, 30)"
+                    ".map(b => (b.getAttribute('aria-label') || '') + '|' + "
+                    "(b.innerText || '').trim()).join('§')"
+                ) or ""
+            except Exception:
+                blob = ""
+            if any(mark in blob for mark in self._FOLLOWED_MARKERS):
+                return {"success": False, "error": "already_following"}
+            return {"success": False, "error": "主页上没有关注按钮（可能已关注）"}
+
+        label = ""
+        try:
+            label = (button.get_attribute("aria-label") or "").strip()
+        except Exception:
+            pass
+
+        self.humanizer.human_click(button)
+
+        # 验证。2026-12-03 实测的坑：主页上的关注按钮点完后**不会变成
+        # aria-label="取消关注"**，而是按钮文字变成「已关注」，并且 aria-label
+        # 可能整个消失——只按 aria-label^='取消关注' 找会一直判失败，
+        # 于是真人已经被关注了、日志却记 verify_failed 不计配额。
+        # 所以这里改成扫「顶部按钮的 aria-label + 文字」，任意命中已关注标记即成功。
+        ok = False
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            page_wait(page, 1200, jitter=0.3)
+            blob = ""
+            try:
+                blob = page.evaluate(
+                    "() => [...document.querySelectorAll('button')].slice(0, 30)"
+                    ".map(b => (b.getAttribute('aria-label') || '') + '|' + "
+                    "(b.innerText || '').trim()).join('§')"
+                ) or ""
+            except Exception:
+                blob = ""
+            if any(mark in blob for mark in self._FOLLOWED_MARKERS):
+                ok = True
+                break
+
+        if not ok:
+            shot = self.debug_shot(page, "follow_profile_not_confirmed")
+            self.db.log(
+                self.name, "follow", "verify_failed",
+                {"target": label or name, "url": page.url, "screenshot": shot,
+                 "note": "主页点击关注后按钮状态未变，不计配额"},
+            )
+            return {"success": False, "error": "主页点击关注后状态未变", "screenshot": shot}
+
+        self.db.increment_quota(self.name, "follow")
+        self.db.log(
+            self.name, "follow", "success",
+            {"target": label or name, "url": page.url, "kind": "person",
+             "author": name, "via": "profile_precheck"},
+        )
+        return {"success": True, "target": label or name, "url": page.url,
+                "author": name, "kind": "person", "via": "profile_precheck"}
+
     _POST_TEXT_JS = """
     (el) => {
       const sels = ["[data-testid='expandable-text-box']", ".feed-shared-text",

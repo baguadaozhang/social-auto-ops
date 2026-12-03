@@ -178,6 +178,32 @@ class Follower:
         return False, "quality_gate"
 
     # ---------- 执行 ----------
+    def _profile_precheck(self, impl, page, info: dict):
+        """关注前打开主页确认身份，返回 (是否通过, 原因, 快照)。
+
+        卡片上常常只有名字和职位、没有地区（搜索结果卡片就是这样），
+        「是不是中国同行」只能靠中文名猜。主页上写着「中国 浙江省 宁波市」，
+        判得准得多——这也正是真人点进去看一眼的动作。
+        代价：每个候选人多一次页面加载（8-12 秒）。
+        """
+        url = str(info.get("url") or "").strip()
+        if not url:
+            return True, "no_url", None
+        snap = impl.profile_snapshot(page, url)
+        if not snap.get("ok"):
+            return False, "profile_unreadable", snap
+        lines = [ln.strip() for ln in str(snap.get("text") or "").splitlines() if ln.strip()]
+        snap["head"] = " | ".join(lines[:2])
+        text = f"{snap.get('name','')}\n{snap.get('text','')}"
+        if self.config.get("follow.exclude_peers", True) and _hit(text, _PEER_HINTS):
+            return False, "peer_identity_profile", snap
+        if self.config.get("follow.exclude_cn", True):
+            if _hit(text, _CN_REGION_HINTS):
+                return False, "cn_region_profile", snap
+            if _cjk_name(str(snap.get("name") or "")):
+                return False, "cn_name_profile", snap
+        return True, "profile_ok", snap
+
     def run(
         self,
         count: int = 3,
@@ -254,31 +280,56 @@ class Follower:
         result["cards_found"] = impl.wait_cards(page)
 
         done = 0
-        index = 0
-        while done < count and index < impl.count_cards(page):
-            info = impl.follow_target(page, index)
+        # 一次性把候选读出来（只读、不点），再逐个处理。
+        # 原因：主页预检会把页面导航走，边读边点的 index 会失效；
+        # 先读完再动作，就不依赖页面还停在列表页。
+        total = impl.count_cards(page)
+        candidates: list[dict] = []
+        for i in range(total):
+            info = impl.follow_target(page, i)
             if not info.get("ok"):
-                index += 1
                 continue
+            info["index"] = i
+            info["post_text"] = impl.post_text(page, i)
+            candidates.append(info)
+        result["candidates"] = len(candidates)
 
-            post_text = impl.post_text(page, index)
-            ok, why = self._quality_pass(info, post_text)
+        precheck = bool(self.config.get("follow.profile_precheck", True))
+        for cand in candidates:
+            if done >= count:
+                break
+            index = cand["index"]
+            ok, why = self._quality_pass(cand, cand.get("post_text") or "")
             if not ok:
                 result["skipped"] += 1
                 result["details"].append(
                     {"index": index, "status": "skipped", "reason": why}
                 )
-                index += 1
                 continue
 
-            outcome = impl.follow_on_card(page, index)
+            if precheck:
+                poke, pwhy, snap = self._profile_precheck(impl, page, cand)
+                if not poke:
+                    result["skipped"] += 1
+                    result["details"].append(
+                        {"index": index, "status": "skipped", "reason": pwhy,
+                         "target": cand.get("target")}
+                    )
+                    continue
+                outcome = impl.follow_on_profile(page, name=cand.get("target") or "")
+                gate = f"{why}+profile"
+                outcome["profile_head"] = (snap or {}).get("head", "")[:160]
+            else:
+                # 老路径：必须还停在列表页才能点卡片
+                outcome = impl.follow_on_card(page, index)
+                gate = why
+
             if outcome.get("success"):
                 result["success"] += 1
                 done += 1
             result["details"].append(
-                {"index": index, "gate": why, **outcome}
+                {"index": index, "gate": gate, **outcome}
             )
-            index += 1
 
             if result["success"] and done < count:
                 # 关注之间也要有间隔：同一时段连点是最典型的机器人指纹
