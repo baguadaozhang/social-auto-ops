@@ -570,17 +570,29 @@ class LinkedInPlatform(BasePlatform):
                 self.humanizer.move_mouse_to(page, point["x"], point["y"])
                 self.humanizer.micro_pause()
                 page.mouse.click(point["x"], point["y"])
-            page_wait(page, 3000)
+            page_wait(page, 1500)
 
-            # 校验：编辑弹窗消失才算发布成功
-            still_open = False
-            try:
-                still_open = page.locator(_EDITOR_PROBE).count() > 0 and \
-                    page.locator(_EDITOR_PROBE).first.is_visible()
-            except Exception:
-                pass
-            if still_open:
-                return self._on_failure(content, "点击发布后弹窗未关闭，可能未发布成功")
+            # 校验：编辑弹窗消失才算发布成功。
+            # 2026-12-03 20:10 实测：带图发布时 3 秒远远不够——图片还在上传，
+            # 弹窗没关就被判成失败，其实帖子 5-8 秒后正常出现在个人主页上。
+            # 改成轮询最多 25 秒，一关就算成功。
+            closed = False
+            deadline = time.monotonic() + 25.0
+            while time.monotonic() < deadline:
+                page_wait(page, 800, jitter=0.2)
+                try:
+                    visible = (
+                        page.locator(_EDITOR_PROBE).count() > 0
+                        and page.locator(_EDITOR_PROBE).first.is_visible()
+                    )
+                except Exception:
+                    visible = False
+                if not visible:
+                    closed = True
+                    break
+            if not closed:
+                self.debug_shot(page, "post_dialog_still_open")
+                return self._on_failure(content, "点击发布后 25 秒弹窗仍未关闭，可能未发布成功")
 
             url = ""
             try:
