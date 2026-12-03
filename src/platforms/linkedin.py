@@ -1122,68 +1122,63 @@ class LinkedInPlatform(BasePlatform):
             "text": text[:1200],
         }
 
-    def follow_on_profile(self, page, name: str = "") -> dict:
-        """在当前已打开的主页上点关注（不做 Connect / 不发邀请）。"""
-        button = None
-        # 必须把查找范围限制在「主页顶部个人信息卡」里。
-        # 2026-12-03 踩到的坑：右栏广告和推荐位也有 aria-label 以「关注」开头的按钮，
-        # 用 page.locator(...).first 会点到广告（实测把一个广告主的公司页关注了）。
-        scope = None
+    def _name_follow_state(self, page, name: str) -> dict:
+        """按「名字」找这个人的关注按钮，返回它当前的状态。
+
+        为什么不靠 DOM 层级圈定范围：2026-12-03 实测主页上根本没有 h1，
+        往上找 section 会一路退到整页，右栏广告和「推荐关注」的按钮都算进来，
+        结果第一次试跑把广告主的公司页关注了。
+        用名字匹配 aria-label（如「关注Rajeev Jain」「取消关注Rajeev Jain」）
+        既精确又不受改版影响。
+        """
+        state = {"follow": None, "following": False, "label": ""}
+        clean = (name or "").replace("'", "").replace('"', "").strip()
+        if not clean:
+            return state
         try:
-            h1 = page.locator("main h1").first
-            if h1.count():
-                scope = h1.locator("xpath=ancestor::section[1]")
+            loc = page.locator(f"button[aria-label*='{clean}']")
+            total = min(loc.count(), 8)
         except Exception:
-            scope = None
-        for sel in self._FOLLOW_BTN_SELECTORS:
-            loc = (scope or page).locator(sel).first
+            return state
+        for i in range(total):
+            el = loc.nth(i)
             try:
-                if loc.count() and loc.is_visible():
-                    button = loc
-                    break
+                label = (el.get_attribute("aria-label") or "").strip()
+                text = (el.inner_text() or "").strip()
             except Exception:
                 continue
+            blob = f"{label}|{text}"
+            if label.startswith("取消关注") or label.startswith("Unfollow") or text in ("已关注", "正在关注", "Following"):
+                state["following"] = True
+                state["label"] = label or text
+                return state
+            if (label.startswith("关注") or label.startswith("Follow")) and state["follow"] is None:
+                try:
+                    if el.is_visible():
+                        state["follow"] = el
+                        state["label"] = label
+                except Exception:
+                    pass
+        return state
+
+    def follow_on_profile(self, page, name: str = "") -> dict:
+        """在当前已打开的主页上点关注（不做 Connect / 不发邀请）。"""
+        state = self._name_follow_state(page, name)
+        if state["following"]:
+            return {"success": False, "error": "already_following", "target": name}
+        button = state["follow"]
         if button is None:
-            blob = ""
-            try:
-                blob = page.evaluate(
-                    "() => [...document.querySelectorAll('button')].slice(0, 30)"
-                    ".map(b => (b.getAttribute('aria-label') || '') + '|' + "
-                    "(b.innerText || '').trim()).join('§')"
-                ) or ""
-            except Exception:
-                blob = ""
-            if any(mark in blob for mark in self._FOLLOWED_MARKERS):
-                return {"success": False, "error": "already_following"}
-            return {"success": False, "error": "主页上没有关注按钮（可能已关注）"}
+            return {"success": False, "error": "主页上没有这个人的关注按钮（可能只能加好友）", "target": name}
 
-        label = ""
-        try:
-            label = (button.get_attribute("aria-label") or "").strip()
-        except Exception:
-            pass
-
+        label = state["label"]
         self.humanizer.human_click(button)
 
-        # 验证。2026-12-03 实测的坑：主页上的关注按钮点完后**不会变成
-        # aria-label="取消关注"**，而是按钮文字变成「已关注」，并且 aria-label
-        # 可能整个消失——只按 aria-label^='取消关注' 找会一直判失败，
-        # 于是真人已经被关注了、日志却记 verify_failed 不计配额。
-        # 所以这里改成扫「顶部按钮的 aria-label + 文字」，任意命中已关注标记即成功。
+        # 验证：再按名字查一次，状态变成「已关注/取消关注」才算成功。
         ok = False
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
             page_wait(page, 1200, jitter=0.3)
-            blob = ""
-            try:
-                blob = page.evaluate(
-                    "() => [...document.querySelectorAll('button')].slice(0, 30)"
-                    ".map(b => (b.getAttribute('aria-label') || '') + '|' + "
-                    "(b.innerText || '').trim()).join('§')"
-                ) or ""
-            except Exception:
-                blob = ""
-            if any(mark in blob for mark in self._FOLLOWED_MARKERS):
+            if self._name_follow_state(page, name)["following"]:
                 ok = True
                 break
 
