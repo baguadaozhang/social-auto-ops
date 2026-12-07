@@ -1259,7 +1259,7 @@ class LinkedInPlatform(BasePlatform):
         if not clean:
             return state
         try:
-            loc = page.locator(f"button[aria-label*='{clean}']")
+            loc = page.locator(f"main button[aria-label*='{clean}']")
             total = min(loc.count(), 8)
         except Exception:
             return state
@@ -1289,9 +1289,9 @@ class LinkedInPlatform(BasePlatform):
         state = {"follow": None, "following": False, "label": ""}
         more = None
         for sel in (
-            "button[aria-label*='更多操作']",
-            "button[aria-label*='More actions']",
-            "button[aria-label*='更多']",
+            "main button[aria-label*='更多操作']",
+            "main button[aria-label*='More actions']",
+            "main button[aria-label*='更多']",
         ):
             loc = page.locator(sel).first
             try:
@@ -1340,6 +1340,54 @@ class LinkedInPlatform(BasePlatform):
             pass
         return state
 
+    def _menu_follow_marker(self, page) -> str:
+        """打开「更多」菜单，看里面是「关注」还是「取消关注」，看完关掉菜单。
+
+        2026-12-07 的坑：有些人（例如 Aquaa Innovations）主页上根本没有独立的
+        关注按钮，关注动作是通过「更多 → 关注」完成的。点完之后按钮消失，
+        按名字找按钮永远找不到，于是被误判成「状态未变」。
+        这种情况只能看菜单里的文案。
+        """
+        more = None
+        for sel in (
+            "main button[aria-label*='更多操作']",
+            "main button[aria-label*='More actions']",
+            "main button[aria-label*='更多']",
+        ):
+            loc = page.locator(sel).first
+            try:
+                if loc.count() and loc.is_visible():
+                    more = loc
+                    break
+            except Exception:
+                continue
+        if more is None:
+            return ""
+        try:
+            self.humanizer.human_click(more)
+        except Exception:
+            return ""
+        page_wait(page, 1000, jitter=0.3)
+        state = ""
+        for sel, val in (
+            ("div[role='menuitem']:has-text('取消关注')", "following"),
+            ("div[role='menuitem']:has-text('Unfollow')", "following"),
+            ("div[role='menuitem']:has-text('关注')", "follow"),
+            ("div[role='menuitem']:has-text('Follow')", "follow"),
+        ):
+            try:
+                if page.locator(sel).first.count():
+                    state = val
+                    break
+            except Exception:
+                continue
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+        page_wait(page, 600, jitter=0.2)
+        return state
+
     def follow_on_profile(self, page, name: str = "") -> dict:
         """在当前已打开的主页上点关注（不做 Connect / 不发邀请）。"""
         state = self._name_follow_state(page, name)
@@ -1359,14 +1407,18 @@ class LinkedInPlatform(BasePlatform):
         label = state["label"]
         self.humanizer.human_click(button)
 
-        # 验证：再按名字查一次，状态变成「已关注/取消关注」才算成功。
+        # 验证：先按名字查按钮状态；查不到再打开「更多」菜单看文案。
+        # 后者是 2026-12-07 补的：有些主页没有独立关注按钮，动作走菜单，
+        # 点完按钮消失，只按名字找会一直判失败（Aquaa Innovations 就是这么丢的）。
         ok = False
-        deadline = time.monotonic() + 8.0
+        deadline = time.monotonic() + 6.0
         while time.monotonic() < deadline:
             page_wait(page, 1200, jitter=0.3)
             if self._name_follow_state(page, name)["following"]:
                 ok = True
                 break
+        if not ok and self._menu_follow_marker(page) == "following":
+            ok = True
 
         if not ok:
             shot = self.debug_shot(page, "follow_profile_not_confirmed")
