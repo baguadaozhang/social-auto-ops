@@ -315,6 +315,17 @@ class Follower:
         self.humanizer.warmup(page)
         # 卡片要等渲染出来再数（2026-11-26 / 11-27 连续两个上午都数到 0）
         result["cards_found"] = impl.wait_cards(page)
+        # 连续几天出现「cards_found=0、skipped=0、failed=0」的 partial 时段，
+        # 事后完全看不出当时页面停在哪儿。零卡片时把 URL 和标题记下来，
+        # 下次就能判断是没结果、被拦、还是页面没渲染出来。
+        if not result["cards_found"]:
+            diag = {}
+            try:
+                diag = {"url": page.url, "title": page.title()}
+            except Exception:
+                pass
+            result["diag"] = diag
+            self.db.log(platform, "follow", "no_cards", diag)
 
         done = 0
         if source == "people":

@@ -416,6 +416,14 @@ class Commenter:
         cards = wait_cards(page) if callable(wait_cards) else impl.count_cards(page)  # type: ignore[attr-defined]
         result["cards_found"] = cards
         if cards == 0:
+            # 零卡片时把页面停在哪儿记下来（连续几天时段空转，事后无从判断）
+            diag = {}
+            try:
+                diag = {"url": page.url, "title": page.title()}
+            except Exception:
+                pass
+            result["diag"] = diag
+            self.db.log(platform, "comment", "no_cards", diag)
             result["error"] = "页面上没有找到帖子卡片"
             return result
 
