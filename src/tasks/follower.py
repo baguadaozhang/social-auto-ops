@@ -25,7 +25,7 @@ from ..risk_control import (
     RiskController,
     TimeWindowClosed,
 )
-from .commenter import tags_in
+from .commenter import Commenter, tags_in
 
 # 行业词：话题词库（supply/quality/cost...）是为"评论什么"设计的，
 # 偏经营管理；很多真实买家帖子只出现产品词（sanitary ware / faucet / shower），
@@ -47,10 +47,32 @@ def industry_match(text: str) -> bool:
 
 # 同行身份词：简介/卡片里出现这些，基本断定是工厂或出口商，不是买家。
 # 只收强信号。supplier / wholesaler / distributor 两边都会用，故意不收。
+# 2026-12-07 补：只挡中文名和英文 manufacturer 不够。印尼、越南、印度的
+# 同行业务员写本地语言，一路漏到主页预检都没被判出来——FITRI Z
+# （CV. Aledro Duta Jaya）的动态页里整屏都是 "Perkenalkan saya..." 的供应商
+# 自荐，却因为帖子里写着 purchasing / procurement 被判成了买家。
 _PEER_HINTS = (
     "manufacturer", "factory", "oem", "odm", "export manager", "export sales",
     "exporting", "exporter", "our factory", "our workshop", "production line",
     "工厂", "生产厂家", "制造商", "出口商", "外贸经理", "外贸业务", "代加工",
+    # 东南亚/南亚本地的「有限公司」与自荐用语
+    "perkenalkan", "kami menyediakan", "kami adalah produsen",
+    "công ty chúng tôi", "chúng tôi chuyên", "nhà sản xuất",
+    "pvt ltd", "pvt. ltd", "sdn bhd",
+)
+
+
+# 帖子级守门：供应商自荐/推销帖。
+# 这类帖子的话题词最齐全（purchasing、procurement、quotation 全写着），
+# 最容易骗过「帖子命中行业词」那一道；但它们不是买家在说话，
+# 去评论等于向同行做自我介绍——既浪费时间，也暴露自己是同行。
+_SELF_PROMO_HINTS = (
+    "perkenalkan saya", "perkenalkan kami", "kami menyediakan", "kami menjual",
+    "mencari pembeli", "kami produsen", "produk kami",
+    "công ty chúng tôi", "chúng tôi chuyên",
+    "we are a manufacturer", "we are a factory", "we are a supplier",
+    "our factory", "we specialize in manufacturing", "our company is a",
+    "我们是", "我司", "本公司", "工厂直销", "欢迎询价",
 )
 
 # 中国及主要产业带地名：命中就当成「同行在同一片市场」，不算海外买家。
@@ -109,6 +131,10 @@ class Follower:
         self.risk = risk
         self.db = db
         self.config = config
+        # 关注不了的人要改成去他帖子下评论，话术库直接用评论器那一套，
+        # 免得关注/评论各自维护一份模板、发出去的口径还不一致。
+        self._commenter = Commenter(browser, humanizer, risk, db, config)
+        self._fallback_done = 0
 
     # ---------- 配额 ----------
     def daily_cap(self, platform: str) -> int:
@@ -224,6 +250,90 @@ class Follower:
             if targets and not _country_hit(str(snap.get("text") or "")[:600], targets):
                 return False, "country_not_target", snap
         return True, "profile_ok", snap
+
+    # ---------- 关注不了时的退路 ----------
+    @staticmethod
+    def _no_follow_entry(outcome: dict) -> bool:
+        """判断这次失败是不是「这个人主页根本没有关注按钮」。"""
+        err = str(outcome.get("error") or "")
+        return ("关注按钮" in err) or ("只能加好友" in err)
+
+    def _comment_fallback(self, impl, page, cand: dict, snap: dict | None) -> dict:
+        """关注不了的人，改为去他的最新帖子下留一条评论。
+
+        为什么值得单独做：三度人脉里的采购经理，主页大多只给「加为好友」，
+        「关注」藏在没有、或者压根不提供。按「只关注、不加好友」的规则，
+        这批最优质的候选原本只能整批跳过（2026-12-07 两场关注 0 成功就是这么来的）。
+        评论不需要先建立关系，是他唯一还会看到的动作，而且比关注强得多。
+
+        约束：每场最多补 1 个（follow.fallback_comment_per_session），
+        花的是评论配额不是关注配额，失败不再重试同类人——避免把
+        「关注任务」悄悄变成「批量评论任务」。
+        """
+        if not self.config.get("follow.fallback_comment", True):
+            return {"skipped": "fallback_disabled"}
+        cap = int(self.config.get("follow.fallback_comment_per_session", 1))
+        if self._fallback_done >= cap:
+            return {"skipped": "fallback_cap_reached", "cap": cap}
+        try:
+            self.risk.check_quota("linkedin", "comment")
+        except QuotaExceeded as exc:
+            return {"skipped": f"comment_quota:{exc}"}
+
+        profile_url = str((snap or {}).get("url") or cand.get("url") or page.url or "")
+        if not profile_url:
+            return {"skipped": "no_profile_url"}
+
+        # 先读他最新一条在讲什么，再挑话术：跟他讲的话题对齐，
+        # 比一句通用夸奖可信得多（真人也都是先看再回）。
+        post_text = ""
+        activity = impl.profile_activity_url(profile_url)
+        if activity:
+            try:
+                page.goto(activity, timeout=45000)
+                page_wait(page, 1500, jitter=0.4)
+                if impl.wait_cards(page, timeout_s=10):
+                    post_text = impl.post_text(page, 0) or ""
+            except Exception:  # noqa: BLE001
+                post_text = ""
+
+        # 三道守门：宁可这一个人不评论，也不要在他帖子底下说错话。
+        # 干跑时 FITRI Z（印尼同行）就是这样被看见的——她的自荐帖里全是
+        # purchasing / procurement，话题匹配反而最容易选中它。
+        if not (post_text or "").strip():
+            return {"skipped": "no_post_text"}
+        if _hit(post_text, _SELF_PROMO_HINTS):
+            return {"skipped": "self_promo_post", "post": (post_text or "")[:80]}
+        if not tags_in(post_text):
+            return {"skipped": "post_off_topic", "post": (post_text or "")[:80]}
+
+        used = self.db.recent_comment_texts(days=7)
+        pick = self._commenter.pick_for(post_text, used)
+        if pick is None:
+            return {"skipped": "no_template"}
+
+        outcome = impl.comment_on_latest_post(
+            page, profile_url, text=pick.text, base_text=pick.base
+        )
+        self._fallback_done += 1
+        outcome.update(
+            {
+                "fallback": "comment_on_latest_post",
+                "pick_base": pick.base,
+                "seen_post": (post_text or "")[:120],
+            }
+        )
+        self.db.log(
+            "linkedin", "follow", "fallback_comment",
+            {
+                "target": cand.get("target") or (snap or {}).get("name") or "",
+                "profile_url": profile_url,
+                "success": bool(outcome.get("success")),
+                "error": outcome.get("error"),
+                "seen_post": (post_text or "")[:100],
+            },
+        )
+        return outcome
 
     def run(
         self,
@@ -361,6 +471,10 @@ class Follower:
                     if outcome.get("success"):
                         result["success"] += 1
                         done += 1
+                    elif self._no_follow_entry(outcome):
+                        outcome["fallback"] = self._comment_fallback(
+                            impl, page, {"url": snap.get("url"), "target": name}, snap
+                        )
                     result["details"].append(
                         {"index": i, "gate": "people_query+profile", **outcome,
                          "profile_head": (snap2 or {}).get("head", "")[:160]}
@@ -436,6 +550,11 @@ class Follower:
                 outcome = impl.follow_on_profile(page, name=cand.get("target") or "")
                 gate = f"{why}+profile"
                 outcome["profile_head"] = (snap or {}).get("head", "")[:160]
+                # 主页没有关注入口：改成去他帖子下评论，别整批丢掉最优质的候选
+                if not outcome.get("success") and self._no_follow_entry(outcome):
+                    outcome["fallback"] = self._comment_fallback(
+                        impl, page, cand, snap
+                    )
             else:
                 # 老路径：必须还停在列表页才能点卡片
                 outcome = impl.follow_on_card(page, index)

@@ -1438,6 +1438,75 @@ class LinkedInPlatform(BasePlatform):
         return {"success": True, "target": label or name, "url": page.url,
                 "author": name, "kind": "person", "via": "profile_precheck"}
 
+    def profile_activity_url(self, profile_url: str) -> str:
+        """把个人主页 URL 换成「动态」页 URL。"""
+        url = str(profile_url or "").split("?")[0].rstrip("/")
+        if not url:
+            return ""
+        if "/recent-activity" in url:
+            return url
+        return f"{url}/recent-activity/all/"
+
+    def comment_on_latest_post(
+        self,
+        page,
+        profile_url: str,
+        text: str,
+        base_text: str | None = None,
+        max_cards: int = 3,
+    ) -> dict:
+        """打开对方「动态」页，对最新一条能评论的帖子留言。
+
+        2026-12-07 加：三度人脉的主页大多只给「加为好友」、不给「关注」，
+        这类人按只关注规则只能跳过——但评论不需要先建立关系，是唯一还能
+        在他面前露脸的动作。个人动态页的帖子卡和信息流同构
+        （div[role='listitem']），所以直接复用 comment_on_card 的那套
+        「输入 → 提交 → 回读评论区」流程，不带第二套实现。
+        """
+        url = self.profile_activity_url(profile_url)
+        if not url:
+            return {"success": False, "error": "profile_url_missing"}
+        try:
+            page.goto(url, timeout=45000)
+        except Exception as exc:  # noqa: BLE001
+            return {"success": False, "error": f"动态页打不开：{exc}", "url": url}
+        page_wait(page, 1800, jitter=0.4)
+        total = self.wait_cards(page, timeout_s=12)
+        if not total:
+            self.debug_shot(page, "activity_no_cards")
+            return {"success": False, "error": "动态页没有帖子", "url": url}
+
+        tried: list[dict] = []
+        for idx in range(min(total, max_cards)):
+            post = ""
+            try:
+                post = self.post_text(page, idx)
+            except Exception:  # noqa: BLE001
+                pass
+            res = self.comment_on_card(page, idx, text, base_text=base_text)
+            tried.append(
+                {"index": idx, "error": res.get("error"), "post": (post or "")[:80]}
+            )
+            if res.get("success"):
+                res.update(
+                    {
+                        "url": url,
+                        "post_index": idx,
+                        "post_text": (post or "")[:200],
+                    }
+                )
+                return res
+            # 只有「这条没有评论按钮」才换下一条；输入框打不开或提交验证失败
+            # 说明页面状态不对，继续连试只会把同一模板发得更乱。
+            if "评论按钮" not in str(res.get("error") or ""):
+                break
+        return {
+            "success": False,
+            "error": "动态页上没有可评论的帖子",
+            "url": url,
+            "tried": tried,
+        }
+
     _POST_TEXT_JS = """
     (el) => {
       const sels = ["[data-testid='expandable-text-box']", ".feed-shared-text",
