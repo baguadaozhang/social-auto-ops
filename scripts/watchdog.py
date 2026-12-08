@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import socket
 import subprocess
+import time
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +34,12 @@ ROOT = Path(__file__).resolve().parent.parent
 LOG = ROOT / "data" / "logs" / "watchdog.log"
 PROFILE = ROOT / "profiles" / "linkedin"
 PORT = 9222
+# 加速器混合端口 + 可执行文件。2026-12-08 加：没有代理时 LinkedIn 会返回
+# 一个空白的 add-phone 壳（7KB HTML、0 个控件），任务全被判成「账号被要求
+# 手机验证」——而真正的修法只是把加速器拉起来。12-07 21:22 重启后没人管
+# 这一步，白等了 11 小时才发现。
+PROXY_PORT = 7897
+CLASH = Path(r"D:\加速器\Clash Verge\clash-verge.exe")
 CREATE_NO_WINDOW = 0x08000000
 
 
@@ -191,6 +198,29 @@ def linkedin_tabs() -> list[dict] | None:
 
 def main() -> int:
     try:
+        # ---------- 0. 代理 ----------
+        # 放在最前面：代理不通的话，后面 Chrome 和守护进程都"活着"，
+        # 但每个时段都会撞上空白页，一天的时段全废。
+        if port_open(PROXY_PORT, timeout=1.0):
+            log(f"OK 代理 {PROXY_PORT} 在监听")
+        else:
+            log(f"DOWN 代理 {PROXY_PORT} 没在监听（LinkedIn 会返回空白页）")
+            if CLASH.exists():
+                try:
+                    subprocess.Popen([str(CLASH)], close_fds=True)
+                    log(f"LAUNCH 加速器 {CLASH.name}")
+                except Exception as exc:  # noqa: BLE001
+                    log(f"WARN 加速器启动失败：{type(exc).__name__}: {exc}")
+                for _ in range(25):
+                    time.sleep(1)
+                    if port_open(PROXY_PORT, timeout=0.6):
+                        log(f"OK 代理 {PROXY_PORT} 已就绪")
+                        break
+                else:
+                    log(f"WARN 加速器已拉起但 {PROXY_PORT} 仍不通，需人工检查节点/开关")
+            else:
+                log(f"WARN 找不到加速器可执行文件：{CLASH}")
+
         # ---------- 1. Chrome ----------
         procs = chrome_processes()
         if procs is None:
