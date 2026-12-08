@@ -466,6 +466,20 @@ class LinkedInPlatform(BasePlatform):
     # 重定向到 /check/china/add-phone，页面不渲染内容，脚本会误判成 DOM 改版）
     _GATE_URL_PATTERNS = ("/check/", "add-phone", "checkpoint", "authwall")
 
+    @staticmethod
+    def _page_is_empty(page) -> bool:
+        """页面是不是一个空白壳（有 HTML、没有内容和控件）。"""
+        try:
+            text = (page.locator("body").inner_text(timeout=3000) or "").strip()
+        except Exception:  # noqa: BLE001
+            return True
+        if text:
+            return False
+        try:
+            return page.locator("input, button, a[href]").count() == 0
+        except Exception:  # noqa: BLE001
+            return True
+
     def detect_blocker(self, page) -> str | None:
         """识别账号级拦截页，返回给人类看的原因；没有拦截返回 None。
 
@@ -480,6 +494,17 @@ class LinkedInPlatform(BasePlatform):
         for pattern in self._GATE_URL_PATTERNS:
             if pattern in low:
                 short = url.split("?")[0]
+                # 2026-12-08 实测：代理断掉时 LinkedIn 也会把请求甩到 add-phone，
+                # 但页面是个空白壳（0 个可交互元素、body 一个字都没有）。
+                # 这时候报「账号被要求验证手机号」会把人引到完全错误的方向——
+                # 12-07 20:06 整场就是这么误判的：其实只要把 Clash 打开再刷新，
+                # 信息流就正常回来了，账号一点问题都没有。
+                # 判据只能是页面上有没有真东西：有内容才算真的被拦。
+                if self._page_is_empty(page):
+                    return (
+                        f"页面打开是空白（{short}）：多半是代理/网络不通、"
+                        "静态资源没加载出来，不是账号被验证。打开代理后重试即可"
+                    )
                 return (
                     f"账号被拦在验证页（{short}）：需要人工在浏览器里完成验证，"
                     "脚本不会绕过"
