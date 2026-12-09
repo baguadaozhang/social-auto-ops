@@ -311,7 +311,10 @@ schedule:
     - "bathroom fittings"       # 3/3
     - "bathroom manufacturer"   # 2/3  同行与买家都在这聊产能交期
     - "shower system"           # 3/3
-    - "bathroom vanity"         # 3/3  浴室柜，你的主力品类之一
+    # 2026-12-09 移除 "bathroom vanity"：浴室柜不是主推品类（内容口径里明确
+    # 不写），而且这个词搜出来的基本是卖柜子的同行广告和装修设计帖——
+    # 12-08 10:39 那一场用它搜，3 条帖子全部 not_discussable，白占一个配额。
+    - "shower enclosure"        # 淋浴房/淋浴隔断，与主推的淋浴套装强相关
     # —— 采购 / 供应链视角（买家的语言）——
     - "sanitary ware supplier"  # 3/3
     - "bathroom supplier"       # 2/3
