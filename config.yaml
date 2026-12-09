@@ -29,6 +29,13 @@ browser:
     facebook: "./profiles/facebook"
   # 页面加载超时（毫秒）
   timeout_ms: 30000
+  # 加速器代理（2026-12-09 加）。没有代理时 LinkedIn 返回一个 7KB 的空白
+  # add-phone 页，任务会被判成「账号要被手机验证」——12-07 和 12-08 各有
+  # 一整场就是这么废的。拿页面前先确认端口在监听，不在就拉起加速器。
+  proxy_port: 7897
+  clash_path: "D:/加速器/Clash Verge/clash-verge.exe"
+  ensure_proxy: true
+  proxy_wait_s: 30
 
 # 每日配额 - 用完即停，绝不硬上
 quota:

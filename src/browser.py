@@ -232,12 +232,49 @@ class BrowserManager:
         self._contexts[platform] = context
         return context
 
+    def ensure_proxy(self) -> bool:
+        """确保加速器代理端口在监听；不在就拉起它并等它起来。
+
+        为什么放在拿页面这一步：LinkedIn 没有代理时会返回一个**空白**的
+        add-phone 页（7KB HTML、0 个 input、0 个 button、正文一个字都没有），
+        任务被当成「账号要被手机验证」整场作废——而人看到的错误信息
+        完全指向错误方向。看门狗每小时查一次，任务却可能落在两次检查
+        中间：12-08 20:50 那一场（1 评论 + 2 关注）就是这么废掉的，
+        20:00 看门狗检查时代理还是好的。
+        """
+        port = int(self.config.get("browser.proxy_port", 0) or 0)
+        if not port or not self.config.get("browser.ensure_proxy", True):
+            return True
+        if self._port_open(port):
+            return True
+        exe = str(self.config.get("browser.clash_path", "") or "").strip()
+        if not exe or not Path(exe).exists():
+            return False
+        try:
+            subprocess.Popen(
+                [exe],
+                close_fds=True,
+                # 脱离子进程组：避免被调用方的作业对象顺手清理
+                creationflags=0x00000008 | 0x01000000,
+            )
+        except Exception:  # noqa: BLE001
+            return False
+        deadline = time.monotonic() + float(
+            self.config.get("browser.proxy_wait_s", 30)
+        )
+        while time.monotonic() < deadline:
+            time.sleep(1.0)
+            if self._port_open(port):
+                return True
+        return False
+
     def page(self, platform: str, url: str | None = None) -> "Page":
         """获取平台页面；可选导航到指定 URL。
 
         CDP 断连（Chrome 被手动关闭）时自动清缓存重连一次，
         保证常驻 daemon 能自愈而不是此后每个任务都失败。
         """
+        self.ensure_proxy()
         try:
             return self._page(platform, url)
         except Exception:

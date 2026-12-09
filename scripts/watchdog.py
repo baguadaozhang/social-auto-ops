@@ -207,7 +207,16 @@ def main() -> int:
             log(f"DOWN 代理 {PROXY_PORT} 没在监听（LinkedIn 会返回空白页）")
             if CLASH.exists():
                 try:
-                    subprocess.Popen([str(CLASH)], close_fds=True)
+                    subprocess.Popen(
+                        [str(CLASH)],
+                        close_fds=True,
+                        # DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB：
+                        # 计划任务把每次运行塞进一个作业对象，任务一结束
+                        # 就把所有子孙进程清掉——12-08 18:00~22:00 每小时
+                        # 都出现一轮「DOWN → 启动 → 就绪」，正是因为上一轮
+                        # 拉起的加速器被执行器的清理顺手带走了。
+                        creationflags=0x00000008 | 0x01000000,
+                    )
                     log(f"LAUNCH 加速器 {CLASH.name}")
                 except Exception as exc:  # noqa: BLE001
                     log(f"WARN 加速器启动失败：{type(exc).__name__}: {exc}")
